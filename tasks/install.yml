@@ -85,13 +85,12 @@
   become: true
   register: lighthouse_user_details
 
-- name: install | Create directories
+- name: install | Create directories  # noqa: risky-file-permissions (keep existing modes)
   ansible.builtin.file:
     path: "{{ item }}"
     state: directory
     owner: "{{ lighthouse_user }}"
     group: "{{ lighthouse_group }}"
-    recurse: true
   loop:
     - "{{ lighthouse_base_dir }}"
     - "{{ lighthouse_install_dir }}"
@@ -103,32 +102,47 @@
     - "{{ lighthouse_validator_data_dir }}"
     - "{{ lighthouse_log_dir }}"
   become: true
+  register: lighthouse_dirs
 
-- name: install | Ownership init marker
-  ansible.builtin.stat:
-    path: "{{ lighthouse_data_dir }}/.ownership_initialized"
-  register: ownership_marker
+# The lighthouse user and group have fixed IDs (lighthouse_uid, lighthouse_gid), so these directories stay correctly
+# owned. They are only re-owned when a file isn't, e.g. a data volume restored from a snapshot taken before the IDs
+# were fixed. A recursive chown on every run walks the live database and fails when the client deletes a file mid-
+# walk.
+- name: install | Find files not owned by the lighthouse user
+  ansible.builtin.command:
+    argv:
+      - find
+      - "{{ item }}"
+      - (
+      - "!"
+      - -uid
+      - "{{ lighthouse_uid }}"
+      - -o
+      - "!"
+      - -gid
+      - "{{ lighthouse_gid }}"
+      - )
+      - -print
+      - -quit
+  loop: "{{ lighthouse_dirs.results | map(attribute='item') | list }}"
+  register: lighthouse_misowned
+  changed_when: false
+  # 1: a file was deleted while find was walking the directory
+  failed_when: lighthouse_misowned.rc not in [0, 1]
+  become: true
 
-- name: install | One-time recursive ownership of data dir
-  when: not ownership_marker.stat.exists
-  block:
-    - name: install | Set recursive ownership of data dir
-      ansible.builtin.file:
-        path: "{{ lighthouse_data_dir }}"
-        state: directory
-        owner: "{{ lighthouse_user }}"
-        group: "{{ lighthouse_group }}"
-        recurse: true
-      become: true
-
-    - name: install | Record that ownership was initialized
-      ansible.builtin.copy:
-        dest: "{{ lighthouse_data_dir }}/.ownership_initialized"
-        content: "initialized: {{ ansible_date_time.iso8601 }}"
-        owner: "{{ lighthouse_user }}"
-        group: "{{ lighthouse_group }}"
-        mode: "0644"
-      become: true
+- name: install | Fix ownership of directories with files not owned by the lighthouse user
+  ansible.builtin.file:
+    path: "{{ item.item }}"
+    state: directory
+    owner: "{{ lighthouse_user }}"
+    group: "{{ lighthouse_group }}"
+    recurse: true
+  loop: "{{ lighthouse_misowned.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.stdout | length > 0
+  become: true
 
 - name: install | Extract lighthouse source to install directory [version {{ _lighthouse_version }}]
   ansible.builtin.unarchive:
